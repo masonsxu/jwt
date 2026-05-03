@@ -368,3 +368,63 @@ This should likely return a JSON of the token back to the user, similar to `Logi
 1. OPTIONAL `Unauthorized`:
 
 On any error logging in, authorizing the user, or when there was no token or a invalid token passed in with the request, the following will happen. The hertz context will be aborted depending on `DisabledAbort`, then `HTTPStatusMessageFunc` is called which by default converts the error into a string. Finally the `Unauthorized` function will be called. This function should likely return a JSON containing the http error code and error message to the user.
+
+## OIDC Standard Integration
+
+This fork adds complete OIDC standard support:
+
+### Features
+
+1. **RS256/RS384/RS512 Support**: Fixed and fully functional
+2. **JWKS Support**: Dynamic public key retrieval from JWKS endpoints
+3. **OIDC Claims Validation**: Support for iss, aud, exp, nbf with clock skew tolerance
+4. **Key Rotation**: Automatic key selection via kid (Key ID)
+5. **OIDC Discovery**: Optional auto-discovery of JWKS URL from discovery endpoint
+
+### Quick Start
+
+#### JWKS Support
+
+```go
+authMiddleware, err := jwt.New(&jwt.HertzJWTMiddleware{
+    Realm:         "test zone",
+    Timeout:       time.Hour,
+    JWKSEnabled:  true,
+    JWKSURL:       "https://your-oidc-provider/.well-known/jwks.json",
+    JWKSCacheTTL: time.Hour,
+    // Optional: Auto-discover JWKS URL from OIDC Discovery
+    DiscoveryURL: "https://your-oidc-provider/.well-known/openid-configuration",
+})
+```
+
+#### OIDC Claims Validation
+
+```go
+authMiddleware, err := jwt.New(&jwt.HertzJWTMiddleware{
+    Realm:            "test zone",
+    Timeout:          time.Hour,
+    SigningAlgorithm: "RS256",
+    ValidateIssuer:    true,
+    AllowedIssuers:    []string{"https://your-issuer.com"},
+    ValidateAudience:   true,
+    AllowedAudiences:  []string{"your-client-id"},
+    ValidateExpiration: true,
+    ValidateNotBefore:  true,
+    ClockSkew:         time.Minute, // Tolerance for clock skew
+})
+```
+
+### Testing
+
+Run tests:
+```sh
+go test ./...
+```
+
+### Interoperability
+
+Tested with RS256/RS384/RS512 algorithms. For zitadel/oidc interoperability, ensure you:
+1. Use RS256/RS384/RS512 algorithm
+2. Configure JWKS endpoint correctly
+3. Use proper iss and aud values in tokens
+

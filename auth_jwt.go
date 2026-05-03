@@ -1043,6 +1043,7 @@ func (mw *HertzJWTMiddleware) validateOIDClaims(claims jwt.MapClaims) error {
 func (mw *HertzJWTMiddleware) ParseToken(ctx context.Context, c *app.RequestContext) (*jwt.Token, error) {
 	var token string
 	var err error
+	var parsedToken *jwt.Token
 
 	methods := strings.Split(mw.TokenLookup, ",")
 	for _, method := range methods {
@@ -1071,43 +1072,37 @@ func (mw *HertzJWTMiddleware) ParseToken(ctx context.Context, c *app.RequestCont
 	}
 
 	if mw.KeyFunc != nil {
-		parsedToken, err := jwt.Parse(token, mw.KeyFunc, mw.ParseOptions...)
-		if err != nil {
-			return nil, err
-		}
-		// Validate OIDC claims
-		if mw.ValidateIssuer || mw.ValidateAudience || mw.ValidateExpiration || mw.ValidateNotBefore {
-			if claims, ok := parsedToken.Claims.(jwt.MapClaims); ok {
-				if err := mw.validateOIDClaims(claims); err != nil {
-					return nil, err
-				}
+		parsedToken, err = jwt.Parse(token, mw.KeyFunc, mw.ParseOptions...)
+	} else {
+		parsedToken, err = jwt.Parse(token, func(t *jwt.Token) (interface{}, error) {
+			if jwt.GetSigningMethod(mw.SigningAlgorithm) != t.Method {
+				return nil, ErrInvalidSigningAlgorithm
 			}
-		}
-		return parsedToken, nil
+			if mw.usingPublicKeyAlgo() {
+				if mw.JWKSEnabled {
+					return mw.getKeyFromJWKS(t)
+				}
+				if mw.pubKey == nil {
+					return nil, ErrMissingKey
+				}
+				return mw.pubKey, nil
+			}
+
+			// save token string if valid
+			c.Set("JWT_TOKEN", token)
+
+			return mw.Key, nil
+		}, mw.ParseOptions...)
 	}
 
-	parsedToken, err := jwt.Parse(token, func(t *jwt.Token) (interface{}, error) {
-		if jwt.GetSigningMethod(mw.SigningAlgorithm) != t.Method {
-			return nil, ErrInvalidSigningAlgorithm
-		}
-		if mw.usingPublicKeyAlgo() {
-			if mw.JWKSEnabled {
-				return mw.getKeyFromJWKS(t)
-			}
-			if mw.pubKey == nil {
-				return nil, ErrMissingKey
-			}
-			return mw.pubKey, nil
-		}
-
-		// save token string if valid
-		c.Set("JWT_TOKEN", token)
-
-		return mw.Key, nil
-	}, mw.ParseOptions...)
-
 	if err != nil {
-		return nil, err
+		if parsedToken == nil {
+			return nil, err
+		}
+		// Check if it's an expiration error
+		if validationErr, ok := err.(*jwt.ValidationError); !ok || validationErr.Errors != jwt.ValidationErrorExpired {
+			return nil, err
+		}
 	}
 
 	// Validate OIDC claims
@@ -1119,10 +1114,8 @@ func (mw *HertzJWTMiddleware) ParseToken(ctx context.Context, c *app.RequestCont
 		}
 	}
 
-	return parsedToken, nil
+	return parsedToken, err
 }
-
-// ParseTokenString parse jwt token string
 func (mw *HertzJWTMiddleware) ParseTokenString(token string) (*jwt.Token, error) {
 	var parsedToken *jwt.Token
 	var err error
