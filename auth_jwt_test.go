@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
@@ -81,11 +82,12 @@ func makeTokenString(SigningAlgorithm, username string) string {
 	claims["exp"] = time.Now().Add(time.Hour).Unix()
 	claims["orig_iat"] = time.Now().Unix()
 	var tokenString string
-	if SigningAlgorithm == "RS256" {
+	switch SigningAlgorithm {
+	case "RS256", "RS384", "RS512":
 		keyData, _ := os.ReadFile("testdata/jwtRS256.key")
 		signKey, _ := jwt.ParseRSAPrivateKeyFromPEM(keyData)
 		tokenString, _ = token.SignedString(signKey)
-	} else {
+	default:
 		tokenString, _ = token.SignedString(key)
 	}
 
@@ -1180,3 +1182,212 @@ func TestLogout(t *testing.T) {
 	assert.DeepEqual(t, http.StatusOK, w.Code)
 	assert.DeepEqual(t, fmt.Sprintf("%s=; domain=%s; path=/", cookieName, cookieDomain), w.Header().Get("Set-Cookie"))
 }
+
+func TestParseTokenRS384(t *testing.T) {
+	authMiddleware, err := New(&HertzJWTMiddleware{
+		Realm:            "test zone",
+		Timeout:          time.Hour,
+		MaxRefresh:       time.Hour * 24,
+		SigningAlgorithm: "RS384",
+		PrivKeyFile:      "testdata/jwtRS256.key",
+		PubKeyFile:       "testdata/jwtRS256.key.pub",
+		Authenticator:    defaultAuthenticator,
+	})
+	assert.Nil(t, err)
+
+	handler := hertzHandler(authMiddleware)
+
+	w := ut.PerformRequest(handler, http.MethodGet, "/auth/hello", nil, ut.Header{Key: "Authorization"})
+	assert.DeepEqual(t, http.StatusUnauthorized, w.Code)
+
+	w = ut.PerformRequest(handler, http.MethodGet, "/auth/hello", nil, ut.Header{Key: "Authorization", Value: "Bearer " + makeTokenString("RS384", "admin")})
+	assert.DeepEqual(t, http.StatusOK, w.Code)
+}
+
+func TestParseTokenRS512(t *testing.T) {
+	authMiddleware, err := New(&HertzJWTMiddleware{
+		Realm:            "test zone",
+		Timeout:          time.Hour,
+		MaxRefresh:       time.Hour * 24,
+		SigningAlgorithm: "RS512",
+		PrivKeyFile:      "testdata/jwtRS256.key",
+		PubKeyFile:       "testdata/jwtRS256.key.pub",
+		Authenticator:    defaultAuthenticator,
+	})
+	assert.Nil(t, err)
+
+	handler := hertzHandler(authMiddleware)
+
+	w := ut.PerformRequest(handler, http.MethodGet, "/auth/hello", nil, ut.Header{Key: "Authorization"})
+	assert.DeepEqual(t, http.StatusUnauthorized, w.Code)
+
+	w = ut.PerformRequest(handler, http.MethodGet, "/auth/hello", nil, ut.Header{Key: "Authorization", Value: "Bearer " + makeTokenString("RS512", "admin")})
+	assert.DeepEqual(t, http.StatusOK, w.Code)
+}
+
+func TestOnlyPublicKey(t *testing.T) {
+	// 测试只配置公钥的场景（用于验证第三方签发的 Token）
+	authMiddleware, err := New(&HertzJWTMiddleware{
+		Realm:            "test zone",
+		Timeout:          time.Hour,
+		SigningAlgorithm: "RS256",
+		PubKeyFile:       "testdata/jwtRS256.key.pub",
+	})
+	assert.Nil(t, err)
+
+	// 使用私钥签名的 Token
+	tokenString := makeTokenString("RS256", "admin")
+
+	// 验证 Token
+	token, err := authMiddleware.ParseTokenString(tokenString)
+	assert.Nil(t, err)
+	assert.NotNil(t, token)
+	assert.True(t, token.Valid)
+}
+
+func TestOnlyPrivateKey(t *testing.T) {
+	// 测试只配置私钥的场景（用于签发 Token）
+	authMiddleware, err := New(&HertzJWTMiddleware{
+		Realm:            "test zone",
+		Timeout:          time.Hour,
+		SigningAlgorithm: "RS256",
+		PrivKeyFile:      "testdata/jwtRS256.key",
+	})
+	assert.Nil(t, err)
+
+	// 直接测试 Token 生成，而不是通过 HTTP 请求
+	tokenString, _, err := authMiddleware.TokenGenerator(MapClaims{
+		"identity": "admin",
+		"exp":     time.Now().Add(time.Hour).Unix(),
+	})
+	assert.Nil(t, err)
+	assert.DeepEqual(t, true, len(tokenString) > 0)
+
+	// 验证生成的 Token 可以使用公钥解析
+	pubKeyData, _ := os.ReadFile("testdata/jwtRS256.key.pub")
+	pubKey, _ := jwt.ParseRSAPublicKeyFromPEM(pubKeyData)
+	token, err := jwt.Parse(tokenString, func(t *jwt.Token) (interface{}, error) {
+		return pubKey, nil
+	})
+	assert.Nil(t, err)
+	assert.NotNil(t, token)
+	assert.DeepEqual(t, true, token.Valid)
+}
+
+func TestMissingKeyError(t *testing.T) {
+	// 测试 RSA 算法但未配置任何密钥的情况
+	_, err := New(&HertzJWTMiddleware{
+		Realm:            "test zone",
+		Timeout:          time.Hour,
+		SigningAlgorithm: "RS256",
+	})
+	assert.NotNil(t, err)
+	assert.DeepEqual(t, ErrMissingKey, err)
+}
+
+func TestPubKeyNilError(t *testing.T) {
+	// 测试公钥为 nil 时的错误
+	authMiddleware, err := New(&HertzJWTMiddleware{
+		Realm:            "test zone",
+		Timeout:          time.Hour,
+		SigningAlgorithm: "RS256",
+		PubKeyFile:       "testdata/jwtRS256.key.pub",
+	})
+	assert.Nil(t, err)
+
+	// 手动将 pubKey 设为 nil，模拟加载失败的场景
+	authMiddleware.pubKey = nil
+
+	// 尝试解析 Token 应该返回错误
+	_, err = authMiddleware.ParseTokenString(makeTokenString("RS256", "admin"))
+	assert.NotNil(t, err)
+	assert.DeepEqual(t, ErrMissingKey.Error(), err.Error())
+}
+
+// TestJWKS tests basic JWKS functionality
+func TestJWKS(t *testing.T) {
+	// Create a mock JWKS server
+	jwksJSON := `{"keys":[{"kty":"RSA","kid":"test-key","use":"sig","alg":"RS256","n":"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9cNSdjN2TtW8B0FewFhYUNdr6k_6RaaKvWZNYBjcc2PEXQxHJGMeAa2vuqnWmu7akE65bUrWBGyR7cG1egghLvNAY0hj_4pP9bTYmk7YqMBM","e":"AQAB"}]}`
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(jwksJSON))
+	}))
+	defer server.Close()
+
+	// Create middleware with JWKS enabled
+	authMiddleware, err := New(&HertzJWTMiddleware{
+		Realm:         "test zone",
+		Timeout:       time.Hour,
+		JWKSEnabled:  true,
+		JWKSURL:       server.URL,
+		JWKSCacheTTL: time.Hour,
+	})
+	assert.Nil(t, err)
+
+	// Refresh JWKS cache
+	err = authMiddleware.refreshJWKSCache()
+	assert.Nil(t, err)
+	assert.NotNil(t, authMiddleware.jwksCache)
+	assert.DeepEqual(t, 1, len(authMiddleware.jwksCache))
+}
+
+// TestJWKSCache tests the cache mechanism
+func TestJWKSCache(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"keys":[{"kty":"RSA","kid":"cache-test","use":"sig","alg":"RS256","n":"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9cNSdjN2TtW8B0FewFhYUNdr6k_6RaaKvWZNYBjcc2PEXQxHJGMeAa2vuqnWmu7akE65bUrWBGyR7cG1egghLvNAY0hj_4pP9bTYmk7YqMBM","e":"AQAB"}]}`))
+	}))
+	defer server.Close()
+
+	authMiddleware, err := New(&HertzJWTMiddleware{
+		Realm:         "test zone",
+		Timeout:       time.Hour,
+		JWKSEnabled:  true,
+		JWKSURL:       server.URL,
+		JWKSCacheTTL: 50 * time.Millisecond, // Short TTL for testing
+	})
+	assert.Nil(t, err)
+
+	// First call should fetch JWKS
+	err = authMiddleware.refreshJWKSCache()
+	assert.Nil(t, err)
+	firstCacheTime := authMiddleware.jwksCacheAt
+	assert.NotNil(t, authMiddleware.jwksCache)
+
+	// Second call within TTL should use cache (jwksCacheAt unchanged)
+	authMiddleware.jwksCacheAt = time.Now() // Reset cache time
+	err = authMiddleware.refreshJWKSCache()
+	assert.Nil(t, err)
+	assert.DeepEqual(t, firstCacheTime.Unix(), authMiddleware.jwksCacheAt.Unix()) // Same cache time
+
+	// After TTL expires, cache should be refreshed
+	authMiddleware.jwksCacheAt = time.Now().Add(-2 * time.Hour) // Force expiry
+	err = authMiddleware.refreshJWKSCache()
+	assert.Nil(t, err)
+	assert.DeepEqual(t, true, authMiddleware.jwksCacheAt.After(firstCacheTime)) // New cache time
+}
+
+// TestJWKSWithKid tests key selection by kid
+func TestJWKSWithKid(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"keys":[{"kty":"RSA","kid":"key1","use":"sig","alg":"RS256","n":"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9cNSdjN2TtW8B0FewFhYUNdr6k_6RaaKvWZNYBjcc2PEXQxHJGMeAa2vuqnWmu7akE65bUrWBGyR7cG1egghLvNAY0hj_4pP9bTYmk7YqMBM","e":"AQAB"},{"kty":"RSA","kid":"key2","use":"sig","alg":"RS256","n":"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9cNSdjN2TtW8B0FewFhYUNdr6k_6RaaKvWZNYBjcc2PEXQxHJGMeAa2vuqnWmu7akE65bUrWBGyR7cG1egghLvNAY0hj_4pP9bTYmk7YqMBM","e":"AQAB"}]}`))
+	}))
+	defer server.Close()
+
+	authMiddleware, err := New(&HertzJWTMiddleware{
+		Realm:         "test zone",
+		Timeout:       time.Hour,
+		JWKSEnabled:  true,
+		JWKSURL:       server.URL,
+	})
+	assert.Nil(t, err)
+
+	err = authMiddleware.refreshJWKSCache()
+	assert.Nil(t, err)
+	assert.DeepEqual(t, 2, len(authMiddleware.jwksCache))
+	assert.NotNil(t, authMiddleware.jwksCache["key1"])
+	assert.NotNil(t, authMiddleware.jwksCache["key2"])
+}
+

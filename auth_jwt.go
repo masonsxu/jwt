@@ -30,6 +30,8 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -38,6 +40,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/protocol"
 	"github.com/elastic/pkcs8"
+	gojose "github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v4"
 )
 
@@ -156,11 +159,21 @@ type HertzJWTMiddleware struct {
 	// Note: PubKeyFile takes precedence over PubKeyBytes if both are set
 	PubKeyBytes []byte
 
+	// JWKS configuration for OIDC compatibility
+	JWKSEnabled  bool          // Enable JWKS support
+	JWKSURL      string        // JWKS endpoint URL (e.g., https://issuer/keys)
+	JWKSCacheTTL time.Duration // Public key cache TTL, default 1 hour
+	DiscoveryURL string        // OIDC Discovery endpoint (optional, e.g., https://issuer/.well-known/openid-configuration)
+
 	// Private key
 	privKey *rsa.PrivateKey
 
 	// Public key
 	pubKey *rsa.PublicKey
+
+	// JWKS cache
+	jwksCache   map[string]interface{} // kid -> public key
+	jwksCacheAt time.Time             // cache timestamp
 
 	// Optionally return the token as a cookie
 	SendCookie bool
@@ -191,6 +204,15 @@ type HertzJWTMiddleware struct {
 
 	// ParseOptions allow to modify jwt's parser methods
 	ParseOptions []jwt.ParserOption
+
+	// OIDC Claims validation
+	ValidateIssuer      bool     // Whether to validate iss
+	AllowedIssuers     []string // Allowed iss list
+	ValidateAudience   bool     // Whether to validate aud
+	AllowedAudiences   []string // Allowed aud list
+	ValidateExpiration bool     // Whether to validate exp (default true)
+	ValidateNotBefore  bool     // Whether to validate nbf
+	ClockSkew          time.Duration // Clock skew tolerance, default 0
 }
 
 var (
@@ -242,6 +264,9 @@ var (
 	// ErrInvalidSigningAlgorithm indicates signing algorithm is invalid, needs to be HS256, HS384, HS512, RS256, RS384 or RS512
 	ErrInvalidSigningAlgorithm = errors.New("invalid signing algorithm")
 
+	// ErrMissingKey indicates that neither private key nor public key is configured for RSA algorithm
+	ErrMissingKey = errors.New("for RSA algorithm, at least one of private key or public key must be configured")
+
 	// ErrNoPrivKeyFile indicates that the given private key is unreadable
 	ErrNoPrivKeyFile = errors.New("private key file unreadable")
 
@@ -253,6 +278,21 @@ var (
 
 	// ErrInvalidPubKey indicates the the given public key is invalid
 	ErrInvalidPubKey = errors.New("public key invalid")
+
+	// ErrJWKSFetchFailed indicates that fetching JWKS failed
+	ErrJWKSFetchFailed = errors.New("failed to fetch JWKS")
+
+	// ErrJWKSKeyNotFound indicates that the key was not found in JWKS
+	ErrJWKSKeyNotFound = errors.New("key not found in JWKS")
+
+	// ErrInvalidIssuer indicates that the issuer is invalid
+	ErrInvalidIssuer = errors.New("invalid issuer")
+
+	// ErrInvalidAudience indicates that the audience is invalid
+	ErrInvalidAudience = errors.New("invalid audience")
+
+	// ErrNotBefore indicates that the token is not yet valid (nbf)
+	ErrNotBefore = errors.New("token is not yet valid")
 
 	// IdentityKey default identity key
 	IdentityKey = "identity"
@@ -268,15 +308,155 @@ func New(m *HertzJWTMiddleware) (*HertzJWTMiddleware, error) {
 }
 
 func (mw *HertzJWTMiddleware) readKeys() error {
-	err := mw.privateKey()
-	if err != nil {
-		return err
+	// 如果配置了私钥，则加载私钥
+	hasPrivKey := mw.PrivKeyFile != "" || len(mw.PrivKeyBytes) > 0
+	if hasPrivKey {
+		if err := mw.privateKey(); err != nil {
+			return err
+		}
 	}
-	err = mw.publicKey()
-	if err != nil {
-		return err
+
+	// 如果配置了公钥，则加载公钥
+	hasPubKey := mw.PubKeyFile != "" || len(mw.PubKeyBytes) > 0
+	if hasPubKey {
+		if err := mw.publicKey(); err != nil {
+			return err
+		}
 	}
+
+	// RSA 算法至少需要一个密钥
+	if mw.usingPublicKeyAlgo() && !hasPrivKey && !hasPubKey {
+		return ErrMissingKey
+	}
+
 	return nil
+}
+
+// JWKS related methods
+
+// jwksResponse represents the JWKS JSON response
+type jwksResponse struct {
+	Keys []json.RawMessage `json:"keys"`
+}
+
+// fetchJWKS fetches JWKS from the given URL
+func (mw *HertzJWTMiddleware) fetchJWKS(url string) ([]byte, error) {
+	resp, err := http.Get(url)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch JWKS: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("JWKS endpoint returned status %d", resp.StatusCode)
+	}
+
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read JWKS response: %w", err)
+	}
+
+	return data, nil
+}
+
+// parseJWKS parses JWKS JSON and extracts public keys
+func (mw *HertzJWTMiddleware) parseJWKS(data []byte) (map[string]interface{}, error) {
+	var jwks jwksResponse
+	if err := json.Unmarshal(data, &jwks); err != nil {
+		return nil, fmt.Errorf("failed to parse JWKS JSON: %w", err)
+	}
+
+	keys := make(map[string]interface{})
+	for _, keyJSON := range jwks.Keys {
+		var jwk gojose.JSONWebKey
+		if err := json.Unmarshal(keyJSON, &jwk); err != nil {
+			continue
+		}
+		if jwk.KeyID != "" && jwk.Key != nil {
+			keys[jwk.KeyID] = jwk.Key
+		}
+	}
+
+	return keys, nil
+}
+
+// refreshJWKSCache refreshes the JWKS cache
+func (mw *HertzJWTMiddleware) refreshJWKSCache() error {
+	url := mw.JWKSURL
+	if url == "" && mw.DiscoveryURL != "" {
+		// Try to discover JWKS URL from OIDC Discovery endpoint
+		discoveryURL := mw.DiscoveryURL
+		resp, err := http.Get(discoveryURL)
+		if err != nil {
+			return fmt.Errorf("failed to fetch discovery document: %w", err)
+		}
+		defer resp.Body.Close()
+
+		var discovery struct {
+			JWKSURI string `json:"jwks_uri"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&discovery); err != nil {
+			return fmt.Errorf("failed to parse discovery document: %w", err)
+		}
+		url = discovery.JWKSURI
+	}
+
+	if url == "" {
+		return errors.New("JWKS URL not configured")
+	}
+
+	data, err := mw.fetchJWKS(url)
+	if err != nil {
+		return err
+	}
+
+	keys, err := mw.parseJWKS(data)
+	if err != nil {
+		return err
+	}
+
+	mw.jwksCache = keys
+	mw.jwksCacheAt = time.Now()
+	return nil
+}
+
+// getKeyFromJWKS gets the public key from JWKS cache, refreshing if necessary
+func (mw *HertzJWTMiddleware) getKeyFromJWKS(token *jwt.Token) (interface{}, error) {
+	// Check if cache needs refresh
+	cacheTTL := mw.JWKSCacheTTL
+	if cacheTTL == 0 {
+		cacheTTL = time.Hour
+	}
+	if mw.jwksCache == nil || time.Since(mw.jwksCacheAt) > cacheTTL {
+		if err := mw.refreshJWKSCache(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Get kid from token header
+	kid, ok := token.Header["kid"].(string)
+	if !ok {
+		// No kid in token, try to use the first key
+		for _, key := range mw.jwksCache {
+			return key, nil
+		}
+		return nil, errors.New("no key found in JWKS")
+	}
+
+	// Find key by kid
+	key, ok := mw.jwksCache[kid]
+	if !ok {
+		// Key not found, refresh cache and try again
+		if err := mw.refreshJWKSCache(); err != nil {
+			return nil, fmt.Errorf("key not found in JWKS: %w", err)
+		}
+		key, ok = mw.jwksCache[kid]
+		if !ok {
+			return nil, errors.New("key not found in JWKS after refresh")
+		}
+	}
+
+	return key, nil
 }
 
 func (mw *HertzJWTMiddleware) privateKey() error {
@@ -448,6 +628,11 @@ func (mw *HertzJWTMiddleware) MiddlewareInit() error {
 		return nil
 	}
 
+	// bypass key settings if JWKS is enabled
+	if mw.JWKSEnabled {
+		return nil
+	}
+
 	if mw.usingPublicKeyAlgo() {
 		return mw.readKeys()
 	}
@@ -591,14 +776,13 @@ func (mw *HertzJWTMiddleware) LogoutHandler(ctx context.Context, c *app.RequestC
 }
 
 func (mw *HertzJWTMiddleware) signedString(token *jwt.Token) (string, error) {
-	var tokenString string
-	var err error
 	if mw.usingPublicKeyAlgo() {
-		tokenString, err = token.SignedString(mw.privKey)
-	} else {
-		tokenString, err = token.SignedString(mw.Key)
+		if mw.privKey == nil {
+			return "", ErrMissingKey
+		}
+		return token.SignedString(mw.privKey)
 	}
-	return tokenString, err
+	return token.SignedString(mw.Key)
 }
 
 // RefreshHandler can be used to refresh a token. The token still needs to be valid on refresh.
@@ -663,6 +847,10 @@ func (mw *HertzJWTMiddleware) CheckIfTokenExpire(ctx context.Context, c *app.Req
 		if !ok || validationErr.Errors != jwt.ValidationErrorExpired {
 			return nil, err
 		}
+	}
+
+	if token == nil {
+		return nil, ErrExpiredToken
 	}
 
 	claims := token.Claims.(jwt.MapClaims)
@@ -759,6 +947,98 @@ func (mw *HertzJWTMiddleware) jwtFromForm(_ context.Context, c *app.RequestConte
 	return token, nil
 }
 
+// validateOIDClaims validates OIDC standard claims
+func (mw *HertzJWTMiddleware) validateOIDClaims(claims jwt.MapClaims) error {
+	now := mw.TimeFunc().Add(mw.ClockSkew)
+
+	// Validate issuer (iss)
+	if mw.ValidateIssuer && len(mw.AllowedIssuers) > 0 {
+		iss, ok := claims["iss"].(string)
+		if !ok {
+			return ErrInvalidIssuer
+		}
+		valid := false
+		for _, allowed := range mw.AllowedIssuers {
+			if iss == allowed {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return ErrInvalidIssuer
+		}
+	}
+
+	// Validate audience (aud)
+	if mw.ValidateAudience && len(mw.AllowedAudiences) > 0 {
+		audInterfaces, ok := claims["aud"].([]interface{})
+		if !ok {
+			audStr, ok := claims["aud"].(string)
+			if !ok {
+				return ErrInvalidAudience
+			}
+			valid := false
+			for _, allowed := range mw.AllowedAudiences {
+				if audStr == allowed {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return ErrInvalidAudience
+			}
+		} else {
+			auds := make([]string, len(audInterfaces))
+			for i, v := range audInterfaces {
+				audStr, ok := v.(string)
+				if !ok {
+					return ErrInvalidAudience
+				}
+				auds[i] = audStr
+			}
+			valid := false
+			for _, allowed := range mw.AllowedAudiences {
+				for _, aud := range auds {
+					if aud == allowed {
+						valid = true
+						break
+					}
+				}
+				if valid {
+					break
+				}
+			}
+			if !valid {
+				return ErrInvalidAudience
+			}
+		}
+	}
+
+	// Validate expiration (exp)
+	if mw.ValidateExpiration {
+		exp, ok := claims["exp"].(float64)
+		if !ok {
+			return ErrMissingExpField
+		}
+		if int64(exp) < now.Unix() {
+			return ErrExpiredToken
+		}
+	}
+
+	// Validate not before (nbf)
+	if mw.ValidateNotBefore {
+		nbf, ok := claims["nbf"].(float64)
+		if !ok {
+			return ErrNotBefore
+		}
+		if int64(nbf) > now.Unix() {
+			return ErrNotBefore
+		}
+	}
+
+	return nil
+}
+
 // ParseToken parse jwt token from hertz context
 func (mw *HertzJWTMiddleware) ParseToken(ctx context.Context, c *app.RequestContext) (*jwt.Token, error) {
 	var token string
@@ -791,14 +1071,32 @@ func (mw *HertzJWTMiddleware) ParseToken(ctx context.Context, c *app.RequestCont
 	}
 
 	if mw.KeyFunc != nil {
-		return jwt.Parse(token, mw.KeyFunc, mw.ParseOptions...)
+		parsedToken, err := jwt.Parse(token, mw.KeyFunc, mw.ParseOptions...)
+		if err != nil {
+			return nil, err
+		}
+		// Validate OIDC claims
+		if mw.ValidateIssuer || mw.ValidateAudience || mw.ValidateExpiration || mw.ValidateNotBefore {
+			if claims, ok := parsedToken.Claims.(jwt.MapClaims); ok {
+				if err := mw.validateOIDClaims(claims); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return parsedToken, nil
 	}
 
-	return jwt.Parse(token, func(t *jwt.Token) (interface{}, error) {
+	parsedToken, err := jwt.Parse(token, func(t *jwt.Token) (interface{}, error) {
 		if jwt.GetSigningMethod(mw.SigningAlgorithm) != t.Method {
 			return nil, ErrInvalidSigningAlgorithm
 		}
 		if mw.usingPublicKeyAlgo() {
+			if mw.JWKSEnabled {
+				return mw.getKeyFromJWKS(t)
+			}
+			if mw.pubKey == nil {
+				return nil, ErrMissingKey
+			}
 			return mw.pubKey, nil
 		}
 
@@ -807,24 +1105,62 @@ func (mw *HertzJWTMiddleware) ParseToken(ctx context.Context, c *app.RequestCont
 
 		return mw.Key, nil
 	}, mw.ParseOptions...)
+
+	if err != nil {
+		return nil, err
+	}
+
+	// Validate OIDC claims
+	if mw.ValidateIssuer || mw.ValidateAudience || mw.ValidateExpiration || mw.ValidateNotBefore {
+		if claims, ok := parsedToken.Claims.(jwt.MapClaims); ok {
+			if err := mw.validateOIDClaims(claims); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return parsedToken, nil
 }
 
 // ParseTokenString parse jwt token string
 func (mw *HertzJWTMiddleware) ParseTokenString(token string) (*jwt.Token, error) {
+	var parsedToken *jwt.Token
+	var err error
+
 	if mw.KeyFunc != nil {
-		return jwt.Parse(token, mw.KeyFunc, mw.ParseOptions...)
+		parsedToken, err = jwt.Parse(token, mw.KeyFunc, mw.ParseOptions...)
+	} else {
+		parsedToken, err = jwt.Parse(token, func(t *jwt.Token) (interface{}, error) {
+			if jwt.GetSigningMethod(mw.SigningAlgorithm) != t.Method {
+				return nil, ErrInvalidSigningAlgorithm
+			}
+			if mw.usingPublicKeyAlgo() {
+				if mw.JWKSEnabled {
+					return mw.getKeyFromJWKS(t)
+				}
+				if mw.pubKey == nil {
+					return nil, ErrMissingKey
+				}
+				return mw.pubKey, nil
+			}
+			return mw.Key, nil
+		}, mw.ParseOptions...)
 	}
 
-	return jwt.Parse(token, func(t *jwt.Token) (interface{}, error) {
-		if jwt.GetSigningMethod(mw.SigningAlgorithm) != t.Method {
-			return nil, ErrInvalidSigningAlgorithm
-		}
-		if mw.usingPublicKeyAlgo() {
-			return mw.pubKey, nil
-		}
+	if err != nil {
+		return nil, err
+	}
 
-		return mw.Key, nil
-	}, mw.ParseOptions...)
+	// Validate OIDC claims
+	if mw.ValidateIssuer || mw.ValidateAudience || mw.ValidateExpiration || mw.ValidateNotBefore {
+		if claims, ok := parsedToken.Claims.(jwt.MapClaims); ok {
+			if err := mw.validateOIDClaims(claims); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return parsedToken, nil
 }
 
 func (mw *HertzJWTMiddleware) unauthorized(ctx context.Context, c *app.RequestContext, code int, message string) {
